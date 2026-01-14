@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>店舗せどりPWA（通知機能付き最終版）</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+body { font-family: Arial; margin:20px; text-align:center; }
+button { padding:10px; margin:5px; font-size:16px; border-radius:6px; border:none; background:#1976d2; color:white; cursor:pointer; }
+ul { text-align:left; margin-top:10px; padding-left:20px; max-height:200px; overflow-y:auto; border:1px solid #ccc; padding:10px; }
+li { margin-bottom:5px; padding:5px; border-bottom:1px solid #eee; cursor:pointer; }
+.recommend { color:green; font-weight:bold; }
+.premium { color:red; font-weight:bold; }
+.outofstock { color:orange; font-weight:bold; }
+#reader { width:100%; max-width:400px; margin:10px auto; }
+canvas { max-width: 100%; margin-top:10px; }
+</style>
+<script src="https://unpkg.com/html5-qrcode"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+
+<h1>店舗せどりPWA（通知機能付き最終版）</h1>
+<p>連続スキャン・CSV出力・履歴管理・価格予測・警告通知</p>
+
+<button id="startScan">連続スキャン開始</button>
+<button id="stopScan">スキャン停止</button>
+<button id="downloadCSV">CSV出力</button>
+<button id="clearHistory">履歴クリア</button>
+
+<div id="reader"></div>
+
+<h3>仕入れ候補リスト</h3>
+<ul id="itemList"></ul>
+
+<h3>過去価格グラフ / 価格予測</h3>
+<canvas id="priceChart"></canvas>
+
+<script>
+const itemList = document.getElementById('itemList');
+const startScan = document.getElementById('startScan');
+const stopScan = document.getElementById('stopScan');
+const downloadCSV = document.getElementById('downloadCSV');
+const clearHistory = document.getElementById('clearHistory');
+const priceChartEl = document.getElementById('priceChart');
+
+let html5QrCode;
+let scanning = false;
+let scannedItems = [];
+let chart;
+
+// ===== 通知関数 =====
+function showNotification(message){
+    if("Notification" in window){
+        if(Notification.permission === "granted"){
+            new Notification(message);
+        }else if(Notification.permission !== "denied"){
+            Notification.requestPermission().then(permission=>{
+                if(permission==="granted") new Notification(message);
+            });
+        }
+    }else{
+        alert(message);
+    }
+}
+
+// ===== サーバ経由API取得（自分用に要変更） =====
+async function getProductData(jan){
+    try{
+        // ここを自分用サーバに置き換えてください
+        const res = await fetch('https://yourserver.com/api/product',{
+            method:'POST',
+            headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({jan})
+        });
+        return await res.json();
+    }catch(e){
+        console.error('API取得失敗', e);
+        alert('API取得失敗');
+        return null;
+    }
+}
+
+// ===== 利益計算 =====
+function calculateProfit(cost, price){
+    return price - cost - (price*0.15 + 100);
+}
+
+// ===== 推奨度判定 =====
+function evaluateItem(item){
+    let rec = '';
+    if(item.profit > 1000 && item.salesRank < 500000) rec = 'recommend';
+    if(item.price/item.cost > 2) rec += ' premium';
+    if(item.stock === 0) rec += ' outofstock';
+    return rec.trim();
+}
+
+// ===== 推奨購入数自動決定 =====
+function recommendedQty(stock, salesRank){
+    if(stock > 5 && salesRank < 100000) return 5;
+    if(stock > 2 && salesRank < 500000) return 3;
+    return 1;
+}
+
+// ===== 過去価格予測（簡易） =====
+function predictPrice(pastPrices){
+    if(!pastPrices || pastPrices.length===0) return null;
+    const sum = pastPrices.reduce((acc,p)=>acc+p.price,0);
+    return Math.round(sum / pastPrices.length);
+}
+
+// ===== リストに追加 =====
+function addItemToList(item){
+    const li = document.createElement('li');
+    li.className = item.recommendationClass;
+    li.innerHTML = `${item.title} | 仕入:${item.cost}円 | 価格:${item.price}円 | 利益:${item.profit.toFixed(0)}円` +
+                   ` | 推奨仕入れ数: ${item.qty}` +
+                   (item.predictedPrice ? ` | 予測価格:${item.predictedPrice}円` : '');
+    li.addEventListener('click', ()=>showPriceChart(item));
+    itemList.appendChild(li);
+
+    // 在庫切れやランキング警告通知
+    if(item.stock === 0) showNotification(`在庫切れ注意: ${item.title}`);
+    if(item.salesRank && item.salesRank < 50000) showNotification(`ランキング高評価: ${item.title}`);
+    if(item.predictedPrice && item.predictedPrice > item.price*1.2) showNotification(`価格上昇予測: ${item.title}`);
+}
+
+// ===== 過去価格グラフ表示 =====
+function showPriceChart(item){
+    const labels = item.pastPrices.map(p=>new Date(p.time).toLocaleDateString());
+    const data = item.pastPrices.map(p=>p.price);
+    if(chart) chart.destroy();
+    chart = new Chart(priceChartEl, {
+        type:'line',
+        data:{ labels, datasets:[{ label:`${item.title} 過去価格`, data, borderColor:'blue', tension:0.2 }] },
+        options:{ responsive:true, scales:{ y:{ beginAtZero:false } } }
+    });
+}
+
+// ===== 連続スキャン開始 =====
+startScan.addEventListener('click', ()=>{
+    if(scanning) return;
+    scanning = true;
+    html5QrCode = new Html5Qrcode("reader");
+    html5QrCode.start(
+        { facingMode: "environment" },
+        { fps:10, qrbox:250 },
+        async (decodedText)=>{
+            if(scannedItems.some(i=>i.jan===decodedText)) return;
+            const data = await getProductData(decodedText);
+            if(!data) return;
+            const cost = Math.floor(Math.random()*1000)+500;
+            const profit = calculateProfit(cost, data.lowestPrice);
+            const recClass = evaluateItem({profit, price:data.lowestPrice, cost, salesRank:data.salesRank, stock:data.stock});
+            const qty = recommendedQty(data.stock, data.salesRank);
+            const predictedPrice = predictPrice(data.pastPrices);
+            const item = {
+                jan: decodedText,
+                title: data.title,
+                cost,
+                price: data.lowestPrice,
+                profit,
+                recommendationClass: recClass,
+                qty,
+                pastPrices: data.pastPrices || [],
+                stock: data.stock,
+                predictedPrice
+            };
+            scannedItems.push(item);
+            addItemToList(item);
+        },
+        (errorMessage)=>{}
+    ).catch(console.error);
+});
+
+// ===== スキャン停止 =====
+stopScan.addEventListener('click', ()=>{
+    if(html5QrCode && scanning){
+        html5QrCode.stop().then(()=>{ scanning=false; }).catch(console.error);
+    }
+});
+
+// ===== CSV出力 =====
+downloadCSV.addEventListener('click', ()=>{
+    if(scannedItems.length===0){ alert('スキャン履歴がありません'); return; }
+    let csv = 'JAN,商品名,仕入,価格,利益,おすすめ,推奨仕入数,在庫,予測価格\n';
+    scannedItems.forEach(i=>{
+        csv += `${i.jan},${i.title},${i.cost},${i.price},${i.profit.toFixed(0)},${i.recommendationClass},${i.qty},${i.stock},${i.predictedPrice || ''}\n`;
+    });
+    const blob = new Blob([csv],{type:'text/csv'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'scan_result.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+});
+
+// ===== 履歴クリア =====
+clearHistory.addEventListener('click', ()=>{
+    scannedItems = [];
+    itemList.innerHTML = '';
+    if(chart) chart.destroy();
+});
+</script>
+
+</body>
+</html>
